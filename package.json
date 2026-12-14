@@ -1,0 +1,24 @@
+{
+  "name": "portfolio-audit",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Учебный анализатор SEO и доступности портфолио",
+  "engines": {
+    "node": ">=20.19"
+  },
+  "scripts": {
+    "audit": "node audit.js",
+    "demo": "node audit.js portfolio",
+    "start": "node server.js",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "apca-w3": "^0.1.9",
+    "axe-core": "^4.14.1",
+    "colord": "^2.14.1",
+    "jsdom": "^26.1.0",
+    "postcss": "^8.5.35",
+    "postcss-custom-properties": "^15.0.5",
+    "wcag-contrast": "^3.0.0"
+  }
+}

@@ -1,86 +1,37 @@
-const fs = require('fs');
-const path = require('path');
-const { fileURLToPath, pathToFileURL } = require('url');
-const target = process.argv[2];
-if (!target) { console.log('Использование: node audit.js <папка, HTML-файл или URL>'); process.exit(1); }
-const results = [];
-function add(group, ok, text) { results.push({ group, ok, text }); }
-function attrs(text) {
-  const out = {};
-  for (const m of text.matchAll(/([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g)) out[m[1].toLowerCase()] = m[2] ?? m[3] ?? m[4] ?? '';
-  return out;
-}
-function displayUrl(url) { return url.protocol === 'file:' ? path.relative(process.cwd(), fileURLToPath(url)) : url.href; }
-function escape(text) { return String(text).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
-async function load(url) {
-  if (url.protocol === 'file:') return fs.promises.readFile(fileURLToPath(url));
-  const response = await fetch(url, { signal: AbortSignal.timeout(10000) });
-  if (!response.ok) throw new Error(`HTTP ${response.status}`);
-  return Buffer.from(await response.arrayBuffer());
-}
-function contrast(a, b) {
-  function light(hex) {
-    if (hex.length === 4) hex = '#' + [...hex.slice(1)].map(c => c + c).join('');
-    const c = [1,3,5].map(i => parseInt(hex.slice(i,i+2),16)/255).map(v => v <= .04045 ? v/12.92 : ((v+.055)/1.055)**2.4);
-    return .2126*c[0]+.7152*c[1]+.0722*c[2];
-  }
-  const [hi,lo] = [light(a), light(b)].sort((x,y) => y-x);
-  return (hi+.05)/(lo+.05);
-}
+'use strict';
+const fs = require('node:fs/promises');
+const { JSDOM } = require('jsdom');
+const { loadTarget, loadResources } = require('./src/load');
+const { checkSeo } = require('./src/seo');
+const { checkAccessibility } = require('./src/accessibility');
+const { checkCss } = require('./src/css-checks');
+const escape = value => String(value).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
 async function main() {
-  let url;
-  if (/^https?:\/\//i.test(target)) url = new URL(target);
-  else { const p = path.resolve(target); url = pathToFileURL(fs.statSync(p).isDirectory() ? path.join(p,'index.html') : p); }
-  const bytes = await load(url), html = bytes.toString('utf8');
-  const markup = html.replace(/<!--[\s\S]*?-->/g,'').replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, m => m.replace(/>[^]*?</,'><'));
-  const tags = [...markup.matchAll(/<([a-z][\w:-]*)\b([^>]*)>/gi)].map(m => ({ name:m[1].toLowerCase(), a:attrs(m[2]) }));
-  const all = name => tags.filter(t => t.name === name);
-  const title = html.match(/<title\b[^>]*>([\s\S]*?)<\/title\s*>/i)?.[1].trim() || '';
-  const desc = all('meta').find(t => (t.a.name || '').toLowerCase() === 'description')?.a.content?.trim() || '';
-  add('SEO',!!title,title ? `Title: ${title}` : 'Нет заполненного title.');
-  add('SEO',!!desc,desc ? `Description: ${desc}` : 'Нет meta description.');
-  const headings = tags.filter(t => /^h[1-6]$/.test(t.name));
-  const count = all('h1').length;
-  add('SEO',count === 1,`Заголовков h1: ${count} (обычно нужен один).`);
-  const images = all('img'), missing = images.filter(t => !('alt' in t.a)).length;
-  add('SEO',missing === 0,`Картинок без alt: ${missing} из ${images.length}.`);
-  for (const prop of ['og:title','og:description','og:image']) {
-    const found = all('meta').some(t => (t.a.property || '').toLowerCase() === prop && !!t.a.content?.trim());
-    add('SEO',found,found ? `${prop} указан.` : `Нет ${prop}.`);
-  }
-  const lang = all('html')[0]?.a.lang?.trim();
-  add('Доступность',!!lang,lang ? `Язык страницы: ${lang}.` : 'Укажите lang у html.');
-  let jumps = 0;
-  for (let i=1;i<headings.length;i++) if (+headings[i].name[1] > +headings[i-1].name[1]+1) jumps++;
-  add('Доступность',jumps===0,`Пропусков уровней заголовков: ${jumps}.`);
-  const aria = tags.filter(t => Object.keys(t.a).some(a => a.startsWith('aria-'))).length;
-  add('Доступность',true,`Элементов с aria-атрибутами: ${aria}. Подписи и управление с клавиатуры проверьте вручную.`);
-  const pairs = tags.map(t => t.a.style || '').map(s => {
-    const a = s.match(/(?:^|;)\s*color\s*:\s*(#[\da-f]{3}(?:[\da-f]{3})?)(?:\s*;|\s*$)/i)?.[1];
-    const b = s.match(/(?:^|;)\s*background(?:-color)?\s*:\s*(#[\da-f]{3}(?:[\da-f]{3})?)(?:\s*;|\s*$)/i)?.[1];
-    return a && b ? contrast(a,b) : null;
-  }).filter(v => v !== null);
-  const low = pairs.filter(v => v < 4.5).length;
-  add('Доступность',low===0,`Контраст: проверено пар HEX-цветов в inline-стилях: ${pairs.length}; ниже 4.5:1 — ${low}. Остальное проверьте вручную.`);
-  const unsafe = all('a').filter(t => t.a.target?.toLowerCase()==='_blank' && !(t.a.rel||'').toLowerCase().split(/\s+/).includes('noopener'));
-  add('Безопасность',unsafe.length===0,`Ссылок target="_blank" без rel="noopener": ${unsafe.length}.`);
-  const http = tags.filter(t => Object.values(t.a).some(v => /^http:\/\//i.test(v)));
-  add('Безопасность',http.length===0,`Элементов со ссылками HTTP без шифрования: ${http.length}.`);
-  const refs = [];
-  for (const tag of tags) {
-    let ref = tag.name==='script' || tag.name==='img' ? tag.a.src : tag.name==='link' && /(?:^|\s)stylesheet(?:\s|$)/i.test(tag.a.rel||'') ? tag.a.href : null;
-    if (ref && !/^(data:|#)/i.test(ref)) try { let item = new URL(ref,url); if (['file:','http:','https:'].includes(item.protocol)) refs.push(item); } catch {}
-  }
-  const unique = [...new Map(refs.map(u => [u.href,u])).values()];
-  add('Производительность',true,`В HTML найдено ресурсов: ${refs.length}, уникальных адресов: ${unique.length}. Это приблизительное число запросов, без ресурсов из CSS и JavaScript.`);
-  let total=bytes.length;
-  add('Производительность',true,`HTML: ${(bytes.length/1024).toFixed(1)} КБ.`);
-  for (const item of unique) try { const data=await load(item); total+=data.length; add('Производительность',true,`${displayUrl(item)}: ${(data.length/1024).toFixed(1)} КБ.`); } catch(e) { add('Производительность',false,`Не удалось получить ${displayUrl(item)}: ${e.message}`); }
-  add('Производительность',total <= 1048576,`Размер доступных проверенных файлов: ${(total/1024).toFixed(1)} КБ.`);
-  const groups = [...new Set(results.map(r => r.group))];
-  for (const group of groups) { console.log(`\n${group}`); for (const item of results.filter(r => r.group===group)) console.log(`${item.ok?'✓':'!'} ${item.text}`); }
-  const sections=groups.map(g=>`<section><h2>${escape(g)}</h2>${results.filter(r=>r.group===g).map(r=>`<div class="item ${r.ok?'ok':'warn'}"><b>${r.ok?'✓':'!'}</b><span>${escape(r.text)}</span></div>`).join('')}</section>`).join('');
-  fs.writeFileSync('report.html',`<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Отчёт аудита</title><style>body{font:16px/1.5 Arial;background:#f2f5f8;color:#21313c;padding:24px}main{max-width:850px;margin:auto}h1{margin-bottom:5px}.intro{color:#5d7180;overflow-wrap:anywhere}section{background:white;border-radius:12px;padding:20px;margin:18px 0;box-shadow:0 2px 12px #2030400d}h2{font-size:20px;margin:0 0 12px}.item{display:flex;gap:12px;border-top:1px solid #edf0f2;padding:10px 0;overflow-wrap:anywhere}.ok b{color:#29825b}.warn b{color:#c1771c}.note{font-size:14px;color:#647987}</style></head><body><main><h1>Отчёт аудита портфолио</h1><p class="intro">${escape(displayUrl(url))}</p><p class="note">Упрощённая проверка исходного HTML. Отчёт не заменяет проверку в браузере и Lighthouse.</p>${sections}</main></body></html>`);
-  console.log('\nОтчёт сохранён: report.html');
+  const target = process.argv[2];
+  if (!target) throw new Error('Укажите папку, HTML-файл или URL. Например: npm run audit -- portfolio');
+  const { url, html } = await loadTarget(target);
+  const dom = new JSDOM(html, { url: url.href });
+  try {
+    const seo = checkSeo(dom.window.document);
+    const accessibility = await checkAccessibility(html);
+    const { resources, omitted } = await loadResources(dom.window.document);
+    let css = [...dom.window.document.querySelectorAll('style')].map(e => e.textContent).join('\n');
+    css += '\n' + resources.filter(r => r.css).map(r => r.css).join('\n');
+    // Inline-стили также разбирает PostCSS, а не регулярное выражение.
+    dom.window.document.querySelectorAll('[style]').forEach((el, index) => {
+      css += `\n.inline-${index} { ${el.getAttribute('style')} }`;
+    });
+    let colors;
+    try { colors = await checkCss(css); }
+    catch (error) { colors = { pairs: [], variables: [], skipped: 0, error: error.message }; }
+    const rows = seo.map(r => `<li class="${r.status}">${escape(r.text)}</li>`).join('');
+    const issues = accessibility.violations.map(v => `<li><strong>${escape(v.description)}</strong> (${escape(v.id)}, ${escape(v.impact)})<ul>${v.nodes.map(n => `<li>${escape(n.target.join(' '))}: ${escape(n.message || '')}</li>`).join('')}</ul><a href="${escape(v.helpUrl)}">Описание проверки</a></li>`).join('');
+    const pairs = colors.pairs.map(p => `<tr><td>${escape(p.theme)}</td><td>${escape(p.selector)}</td><td>${escape(p.text)} / ${escape(p.background)}</td><td>${p.ratio.toFixed(2)}:1</td><td>${p.wcagNormal === 'pass' ? 'Да' : 'Нет'}</td><td>${p.wcagLarge === 'pass' ? 'Да' : 'Нет'}</td><td>${p.apcaLc.toFixed(1)}</td></tr>`).join('');
+    const resourceRows = resources.map(r => `<li>${escape(r.url)}: ${r.error ? 'не загружен — ' + escape(r.error) : (r.size / 1024).toFixed(1) + ' КБ'}</li>`).join('');
+    const report = `<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Отчёт проверки портфолио</title><style>body{font:16px/1.5 Arial,sans-serif;background:#f2f5f8;color:#21313c;padding:24px}main{max-width:1000px;margin:auto}section{background:white;border-radius:10px;padding:20px;margin:18px 0;overflow:auto}li{margin:8px 0;overflow-wrap:anywhere}.warn{color:#8a4c00}.pass{color:#21683f}table{border-collapse:collapse;width:100%}td,th{border:1px solid #ccc;padding:8px;text-align:left}small{color:#526570}</style></head><body><main><h1>Проверка портфолио</h1><p>${escape(url.href)}</p><p>Учебная автоматическая проверка. Она не гарантирует позиции сайта в поиске.</p><section><h2>SEO</h2><ul>${rows}</ul></section><section><h2>Доступность: axe-core</h2><p>Нарушений: ${accessibility.violations.length}, пройдено правил: ${accessibility.passed}, требуют ручной проверки: ${accessibility.incomplete.length}.</p><ul>${issues || '<li>Автоматических нарушений не найдено.</li>'}</ul><p>Требуют ручной проверки: ${escape(accessibility.incomplete.map(i => i.id).join(', ') || 'нет в результатах axe')}.</p></section><section><h2>Контраст CSS</h2><p>Проверяются только пары color и background в одном CSS-правиле, без прозрачности, градиентов и изображений. Это не вычисленные стили страницы. WCAG AA: обычный текст ≥ 4,5:1, крупный ≥ 3:1. APCA Lc — дополнительное значение, не оценка соответствия WCAG.</p><p>Найдено CSS-переменных: ${colors.variables.length}; пар: ${colors.pairs.length}; пропущено неподходящих пар: ${colors.skipped}.${colors.error ? ' Ошибка разбора CSS: ' + escape(colors.error) : ''}</p><table><thead><tr><th>Тема</th><th>Правило</th><th>Текст / фон</th><th>WCAG</th><th>AA обычный</th><th>AA крупный</th><th>APCA Lc</th></tr></thead><tbody>${pairs || '<tr><td colspan="7">Подходящих пар не найдено; нужна проверка в браузере.</td></tr>'}</tbody></table></section><section><h2>Ресурсы</h2><p>Размеры отдельных файлов из HTML, не скорость загрузки и не Core Web Vitals. Ресурсы внутри CSS и JavaScript не учитываются. Пропущено из-за ограничения: ${omitted}.</p><ul>${resourceRows}</ul></section><p><small>axe в jsdom не проверяет визуальный контраст; скрипты сайта не выполняются. Проверьте адаптивность, индексацию и скорость дополнительно в браузере, Search Console и Lighthouse.</small></p></main></body></html>`;
+    await fs.writeFile('report.html', report);
+    console.log(`Проверено: ${url.href}\nSEO замечаний: ${seo.filter(r => r.status === 'warn').length}\naxe нарушений: ${accessibility.violations.length}; требуют ручной проверки: ${accessibility.incomplete.length}\nКонтрастных пар: ${colors.pairs.length}; пропущено: ${colors.skipped}\nОтчёт: report.html`);
+  } finally { dom.window.close(); }
 }
-main().catch(e => { console.error(`Ошибка: ${e.message}`); process.exitCode=1; });
+main().catch(error => { console.error('Ошибка:', error.message); process.exitCode = 1; });
